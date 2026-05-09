@@ -1,0 +1,591 @@
+set shell := ["bash", "-c"]
+
+# Defaults (injected into shell at runtime)
+links_default := "justfile .gitignore src_dir"
+template_dir_default := ".."
+
+[private]
+_links:
+  @printf "%s\n" "${SYMLINK_LINKS:-{{links_default}}}"
+
+[private]
+_template_dir:
+  @printf "%s\n" "${SYMLINK_TEMPLATE_DIR:-{{template_dir_default}}}"
+
+[private]
+[no-cd]
+_validate:
+  #!/usr/bin/env bash
+  set -eufo pipefail
+  rows=()
+  declare -i level_width=0
+  declare -i status_width=0
+  declare -i local_width=0
+  add_row() {
+    local level="$1"
+    local status="$2"
+    local local_path="$3"
+    local target="$4"
+    rows+=("$level|$status|$local_path|$target")
+    if (( ${#level} > level_width )); then
+      level_width=${#level}
+    fi
+    if (( ${#status} > status_width )); then
+      status_width=${#status}
+    fi
+    if (( ${#local_path} > local_width )); then
+      local_width=${#local_path}
+    fi
+  }
+  entries="$(just symlink _links)"
+  dir="$(just symlink _template_dir)"
+  green=$'\033[32m'
+  cyan=$'\033[36m'
+  yellow=$'\033[33m'
+  red=$'\033[31m'
+  reset=$'\033[0m'
+  # Template root itself must exist.
+  if [ ! -d "$dir" ]; then
+    >&2 echo "${red}error${reset} target base ✗ $red$dir$reset"
+    exit 2
+  else
+    add_row 'ok' 'target base' "" "$dir"
+  fi
+  conflict=0
+  for entry in $entries; do
+    target="$dir/$entry"
+    # Entry is a symlink.
+    if [ -L "$entry" ]; then
+      dest="$(readlink "$entry" 2>/dev/null || true)"
+      # Broken symlink.
+      if [ ! -e "$entry" ]; then
+        add_row 'warning' 'broken' "$entry" "$dest"
+        continue
+      fi
+      # Symlink already points to expected managed dest.
+      if [ "$dest" = "$target" ]; then
+        add_row 'ok' 'linked' "$entry" "$dest"
+        continue
+      fi
+      # Symlink points somewhere unexpected.
+      add_row 'conflict' 'misdirected' "$entry" "$dest"
+      conflict=1
+      continue
+    fi
+    # Entry exists as a materialized file/directory.
+    if [ -e "$entry" ] && [ -e "$target" ]; then
+      # Materialized content exactly matches template content.
+      # Safe to relink later.
+      if diff -qr "$target" "$entry" >/dev/null; then
+        add_row 'ok' 'clean copy' "$entry" "$target"
+        continue
+      fi
+      add_row 'conflict' 'dirty copy' "$entry" "$target"
+      while IFS= read -r line; do
+        # Files differ
+        if [[ "$line" == Files\ *\ and\ *\ differ ]]; then
+          local_path="$(echo "$line" | sed -E 's|^Files .* and (.*) differ$|\1|')"
+          target_path="$dir/$local_path"
+          add_row '' 'M' "$local_path" "$target_path"
+          continue
+        fi
+        # Exists only locally
+        if [[ "$line" == "Only in $entry"* ]]; then
+          dir_part="$(echo "$line" | sed -E 's|^Only in ([^:]+): .*|\1|')"
+          name_part="$(echo "$line" | sed -E 's|^Only in [^:]+: (.*)$|\1|')"
+          local_path="$dir_part/$name_part"
+          target_path="$dir/${local_path}"
+          add_row '' 'A' "$local_path" "$target_path"
+          continue
+        fi
+        # Exists only in target/template
+        if [[ "$line" == "Only in $target"* ]]; then
+          dir_part="$(echo "$line" | sed -E 's|^Only in ([^:]+): .*|\1|')"
+          name_part="$(echo "$line" | sed -E 's|^Only in [^:]+: (.*)$|\1|')"
+          target_path="$dir_part/$name_part"
+          local_path="${target_path#"$dir/"}"
+          add_row '' 'D' "$local_path" "$target_path"
+          continue
+        fi
+        add_row 'conflict' '?' "$line" ""
+      done < <(diff -qr "$target" "$entry" || true)
+      conflict=1
+      continue
+    fi
+    # Missing locally
+    if [ ! -e "$entry" ]; then
+      if [ -e "$target" ]; then
+        add_row 'warning' "local missing" "$entry" "$target"
+        continue
+      else
+        add_row 'warning' "both missing" "$entry" "$target"
+        continue
+      fi
+    fi
+    if [ ! -e "$target" ]; then
+      add_row 'warning' "target missing" "$entry" "$target"
+      continue
+    fi
+    add_row 'error' "unknown" "$entry" "$target"
+  done
+  # Render rows
+  for row in "${rows[@]}"; do
+    arrow="->"
+    status_align="-"
+    local_align=""
+    IFS='|' read -r level status local_path target <<< "$row"
+    case "$level" in
+      ok)
+        level_color="$green"
+        ;;
+      warning)
+        level_color="$yellow"
+        ;;
+      error)
+        level_color="$red"
+        ;;
+      conflict)
+        level_color="$red"
+        ;;
+    esac
+    case "$status" in
+      "target base")
+        local_color="$reset"
+        arrow=" ✓"
+        target_color="$green"
+        ;;
+      linked)
+        local_color="$cyan"
+        target_color="$green"
+        ;;
+      broken)
+        local_color="$red"
+        target_color="$red"
+        ;;
+      misdirected)
+        local_color="$yellow"
+        target_color="$green"
+        ;;
+      "clean copy")
+        local_color="$green"
+        arrow="=="
+        target_color="$green"
+        ;;
+      "dirty copy")
+        local_align="-"
+        local_color="$yellow"
+        arrow="!="
+        target_color="$green"
+        ;;
+      "local missing")
+        local_color="$red"
+        arrow="><"
+        target_color="$green"
+        ;;
+      "target missing")
+        local_color="$green"
+        arrow="><"
+        target_color="$red"
+        ;;
+      "both missing")
+        local_color="$red"
+        arrow="><"
+        target_color="$red"
+        ;;
+      "non-managed")
+        local_color="$yellow"
+        if [ -e "$local_path" ]; then
+          target_color="$green"
+        else
+          target_color="$red"
+        fi
+        ;;
+      'M')
+        status_align=""
+        local_align="-"
+        local_color="$yellow"
+        arrow="><"
+        target_color="$green"
+      ;;
+      'A')
+        status_align=""
+        local_align="-"
+        local_color="$green"
+        arrow="><"
+        target_color="$red"
+      ;;
+      'D')
+        status_align=""
+        local_align="-"
+        local_color="$red"
+        arrow="><"
+        target_color="$green"
+      ;;
+      '?')
+        status_align=""
+        local_align="-"
+        local_color="$red"
+        arrow="><"
+        target_color="$green"
+      ;;
+      "unknown")
+        local_color="$red"
+        arrow="??"
+        target_color="$red"
+      ;;
+    esac
+    >&2 printf "%b%-${level_width}s%b %${status_align}${status_width}s %b%${local_align}${local_width}s%b %s %b%s%b\n" \
+      "$level_color" \
+      "$level" \
+      "$reset" \
+      "$status" \
+      "$local_color" \
+      "$local_path" \
+      "$reset" \
+      "$arrow" \
+      "$target_color" \
+      "$target" \
+      "$reset"
+  done
+  exit "$conflict"
+
+# Re-link entries to the template directory
+[no-cd]
+relink:
+  #!/usr/bin/env bash
+  set -eufo pipefail
+  # Run validation first.
+  # Exit immediately on conflicts or configuration errors.
+  green=$'\033[32m'
+  cyan=$'\033[36m'
+  yellow=$'\033[33m'
+  red=$'\033[31m'
+  reset=$'\033[0m'
+  >&2 echo "validating..."
+  if ! just symlink _validate; then
+    code="$?"
+    case "$code" in
+      1)
+        >&2 echo "${red}error${reset} relink aborted due to conflicts"
+        ;;
+      2)
+        >&2 echo "${red}error${reset} relink aborted due to configuration error"
+        ;;
+      *)
+        >&2 echo "${red}error${reset} relink aborted due to validation failure"
+        ;;
+    esac
+    exit "$code"
+  fi
+  rows=()
+  declare -i action_width=0
+  declare -i status_width=0
+  declare -i local_width=0
+  add_row() {
+    local action="$1"
+    local status="$2"
+    local local_path="$3"
+    local target="$4"
+    rows+=("$action|$status|$local_path|$target")
+    if (( ${#action} > action_width )); then
+      action_width=${#action}
+    fi
+    if (( ${#status} > status_width )); then
+      status_width=${#status}
+    fi
+    if (( ${#local_path} > local_width )); then
+      local_width=${#local_path}
+    fi
+  }
+  entries="$(just symlink _links)"
+  dir="$(just symlink _template_dir)"
+  >&2 echo
+  >&2 echo "relinking..."
+  for entry in $entries; do
+    target="$dir/$entry"
+    dest="$(readlink "$entry" 2>/dev/null || true)"
+    # Missing original entry.
+    # Already warned during validation.
+    if [ ! -e "$target" ]; then
+      add_row 'no op' 'missing' "$entry" "$target"
+      continue
+    fi
+    # Already correctly linked.
+    if [ -L "$entry" ] && [ "$dest" = "$target" ]; then
+      # >&2 echo "OK: $entry already linked"
+      add_row 'no op' 'linked' "$entry" "$target"
+      continue
+    fi
+    # Remove clean materialized state before relinking.
+    if [ -e "$entry" ] || [ -L "$entry" ]; then
+      rm -rf "$entry"
+      add_row 'remove' 'clean copy' "$entry" ""
+    fi
+    ln -s "$target" "$entry"
+    # >&2 echo "linked: $entry -> $target"
+    add_row 'link' 'fresh' "$entry" "$target"
+  done
+  # Render rows
+  for row in "${rows[@]}"; do
+    arrow="->"
+    IFS='|' read -r action status local_path target <<< "$row"
+    case "$status" in
+      missing)
+        local_color="$red"
+        target_color="$red"
+        ;;
+      linked)
+        local_color="$cyan"
+        target_color="$green"
+        ;;
+      "clean copy")
+        local_color="$green"
+        arrow=""
+        target_color="$reset"
+        ;;
+      fresh)
+        local_color="$cyan"
+        target_color="$green"
+        ;;
+    esac
+    >&2 printf "%-${action_width}s %-${status_width}s %b%${local_width}s%b %s %b%s%b\n" \
+      "$action" \
+      "$status" \
+      "$local_color" \
+      "$local_path" \
+      "$reset" \
+      "$arrow" \
+      "$target_color" \
+      "$target" \
+      "$reset"
+  done
+  >&2 echo
+  >&2 echo "current status"
+  just symlink status
+
+[no-cd]
+unlink:
+  #!/usr/bin/env bash
+  set -eufo pipefail
+  # Validate configuration only.
+  # Conflict state is acceptable for unlink.
+  if ! just symlink _validate >/dev/null; then
+    code="$?"
+
+    if [ "$code" -ge 2 ]; then
+      >&2 echo "ERROR: unlink aborted due to configuration error"
+      exit "$code"
+    fi
+  fi
+  entries="$(just symlink _links)"
+  for entry in $entries; do
+    # Entry already materialized.
+    # Never overwrite local state during unlink.
+    if [ ! -L "$entry" ]; then
+      if [ -e "$entry" ]; then
+        >&2 echo "SKIP: $entry already materialized"
+      else
+        >&2 echo "WARNING: $entry does not exist locally"
+      fi
+      continue
+    fi
+    target="$(readlink "$entry")"
+    # Broken symlink.
+    if [ ! -e "$entry" ]; then
+      >&2 echo "WARNING: broken symlink: $entry -> $target"
+      continue
+    fi
+    # Materialize symlinked directory.
+    if [ -d "$target" ]; then
+      rm "$entry"
+      cp -r "$target" "$entry"
+    # Materialize symlinked file.
+    else
+      cp --remove-destination "$target" "$entry"
+    fi
+    >&2 echo "UNLINKED: $entry"
+  done
+
+[no-cd]
+status:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  rows=()
+  declare -i status_width=0
+  declare -i local_width=0
+  add_row() {
+    local status="$1"
+    local local_path="$2"
+    local target="$3"
+    rows+=("$status|$local_path|$target")
+    if (( ${#status} > status_width )); then
+      status_width=${#status}
+    fi
+    if (( ${#local_path} > local_width )); then
+      local_width=${#local_path}
+    fi
+  }
+  entries="$(just symlink _links)"
+  dir="$(just symlink _template_dir)"
+  green=$'\033[32m'
+  cyan=$'\033[36m'
+  yellow=$'\033[33m'
+  red=$'\033[31m'
+  reset=$'\033[0m'
+  if [ ! -d "$dir" ]; then
+    add_row 'NNNNNN base' "" "$dir"
+  else
+    add_row 'YYYYYY base' "" "$dir"
+  fi
+  # Managed entries
+  for entry in $entries; do
+    target="$dir/$entry"
+    # Entry is a symlink
+    if [ -L "$entry" ]; then
+      dest="$(readlink "$entry" 2>/dev/null || true)"
+      # Broken symlink
+      if [ ! -e "$entry" ]; then
+        add_row "broken" "$entry" "$dest"
+        continue
+      fi
+      # Correct managed symlink
+      if [ "$dest" = "$target" ]; then
+        add_row "linked" "$entry" "$dest"
+        continue
+      fi
+      # Symlink points elsewhere
+      add_row "misdirected" "$entry" "$dest"
+      continue
+    fi
+    # Materialized local entry
+    if [ -e "$entry" ] && [ -e "$target" ]; then
+      if diff -qr "$target" "$entry" >/dev/null; then
+        add_row "clean copy" "$entry" "$target"
+      else
+        add_row "dirty copy" "$entry" "$target"
+      fi
+      continue
+    fi
+    # Missing locally
+    if [ ! -e "$entry" ]; then
+      if [ -e "$target" ]; then
+        add_row "local missing" "$entry" "$target"
+        continue
+      else
+        add_row "both missing" "$entry" "$target"
+        continue
+      fi
+    fi
+    if [ ! -e "$target" ]; then
+      add_row "target missing" "$entry" "$target"
+      continue
+    fi
+    add_row "unknown" "$entry" "$target"
+
+
+
+    # Missing locally but exists in template
+    if [ -e "$target" ]; then # ??
+      add_row "local missing" "$entry" "$target"
+      continue
+    fi
+    # Missing from template itself
+    add_row "target missing" "$entry" "$target"
+
+
+
+  done
+  # Non-managed symlinks in current directory
+  shopt -s nullglob dotglob
+  for path in *; do
+    [ "$path" = "." ] && continue
+    [ "$path" = ".." ] && continue
+    if [ -L "$path" ]; then
+      managed=0
+      for entry in $entries; do
+        if [ "$path" = "$entry" ]; then
+          managed=1
+          break
+        fi
+      done
+      if [ "$managed" -eq 0 ]; then
+        dest="$(readlink "$path" 2>/dev/null || true)"
+        add_row "non-managed" "$path" "$dest"
+      fi
+    fi
+  done
+  # Render rows
+  for row in "${rows[@]}"; do
+    arrow="->"
+    IFS='|' read -r status local_path target <<< "$row"
+    case "$status" in
+      # the trick is to use the same amount of characters not to wreck width measurement
+      "NNNNNN base")
+        status="target base"
+        local_color="$reset"
+        arrow=" ✗"
+        target_color="$red"
+        ;;
+      "YYYYYY base")
+        status="target base"
+        local_color="$reset"
+        arrow=" ✓"
+        target_color="$green"
+        ;;
+      linked)
+        local_color="$cyan"
+        target_color="$green"
+        ;;
+      broken)
+        local_color="$yellow"
+        target_color="$red"
+        ;;
+      misdirected)
+        local_color="$yellow"
+        target_color="$green"
+        ;;
+      "clean copy")
+        local_color="$green"
+        arrow="=="
+        target_color="$green"
+        ;;
+      "dirty copy")
+        local_color="$yellow"
+        arrow="!="
+        target_color="$green"
+        ;;
+      "local missing")
+        local_color="$red"
+        arrow="><"
+        target_color="$green"
+        ;;
+      "target missing")
+        local_color="$green"
+        arrow="><"
+        target_color="$red"
+        ;;
+      "both missing")
+        local_color="$red"
+        arrow="><"
+        target_color="$red"
+        ;;
+      "non-managed")
+        local_color="$yellow"
+        if [ -e "$local_path" ]; then
+          target_color="$green"
+        else
+          target_color="$red"
+        fi
+        ;;
+    esac
+    >&2 printf "%-${status_width}s %b%${local_width}s%b %s %b%s%b\n" \
+      "$status" \
+      "$local_color" \
+      "$local_path" \
+      "$reset" \
+      "$arrow" \
+      "$target_color" \
+      "$target" \
+      "$reset"
+  done
+

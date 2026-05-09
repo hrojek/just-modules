@@ -1,13 +1,9 @@
 
 # defaults from env
-IMAGE      := env_var_or_default("IMAGE", "app")
-TAG        := env_var_or_default("TAG", "latest")
-DOCKERFILE := env_var_or_default("DOCKERFILE", "Dockerfile")
-CONTEXT    := env_var_or_default("CONTEXT", ".")
-
-[default]
-_default:
-  @just --list
+IMAGE      := env_var_or_default("DOCKER_IMAGE", "app")
+TAG        := env_var_or_default("DOCKER_TAG", "latest")
+DOCKERFILE := env_var_or_default("DOCKER_DOCKERFILE", "Dockerfile")
+CONTEXT    := env_var_or_default("DOCKER_CONTEXT", ".")
 
 required := "docker"
 optional := ""
