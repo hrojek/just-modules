@@ -11,6 +11,21 @@ _default:
     | grep -v '^_' \
     | awk -F'::' 'NF==1 { print; next } { if ($1 != mod) { if (mod) print ""; mod = $1; print mod } print "  " $2 }'
 
+# Onboards other projects from an external just-modules clone
+onboard target:
+  #!/usr/bin/env bash
+  set -euo pipefail
+  if [[ -e {{target}}/justfile || -e {{target}}/.just ]]; then
+    >&2 echo "{{target}}/justfile or {{target}}/.just already exist. Skipping."
+    exit 0
+  fi
+  relative_justfile=$(realpath --relative-to="{{target}}" ./justfile)
+  relative_justdir=$(realpath --relative-to="{{target}}" ./.just)
+  ln -s "${relative_justfile}" {{target}}/justfile
+  ln -s "${relative_justdir}" {{target}}/.just
+  >&2 echo "Execute cd {{target}} && just bootstrap"
+
+# Initializes the just-modules suite for the current directory
 bootstrap:
   @if [ -f local.just ]; then \
     >&2 echo "local.just already exists. Skipping."; \

@@ -68,6 +68,7 @@ _validate:
         continue
       fi
       # Symlink points somewhere unexpected.
+      echo "DEBUG: $actual_symlink_destination | $expected_managed_path"
       add_row 'conflict' 'misdirected' "$entry" "$actual_symlink_destination"
       conflict=$((conflict + 1))
       continue
